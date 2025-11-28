@@ -1,0 +1,12 @@
+streamlit
+pandas
+google-generativeai
+matplotlib
+seaborn
+python-dotenv
+google-auth
+google-auth-oauthlib
+fpdf
+tabulate
+numpy
+plotly
