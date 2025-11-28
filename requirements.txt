@@ -10,3 +10,5 @@ fpdf
 tabulate
 numpy
 plotly
+requests
+extra-streamlit-components

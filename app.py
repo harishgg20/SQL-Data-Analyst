@@ -1,18 +1,24 @@
+
 import streamlit as st
 import pandas as pd
 import os
 import re
 import io
 import time
+import datetime
 from dotenv import load_dotenv
 import matplotlib.pyplot as plt
 import seaborn as sns
 from src.database import DatabaseManager
 from src.llm import GeminiClient
 from src.email_service import EmailService
+import extra_streamlit_components as stx
 
 # Load environment variables
 load_dotenv()
+
+# Allow OAuth over HTTP for localhost
+os.environ['OAUTHLIB_INSECURE_TRANSPORT'] = '1'
 
 # Page Config
 st.set_page_config(page_title="AI SQL Analyst", page_icon="📊", layout="wide")
@@ -39,7 +45,21 @@ if "username" not in st.session_state:
 st.session_state.db_manager.init_users_table()
 st.session_state.db_manager.init_history_table()
 
-# Google OAuth Configuration
+# Cookie Manager
+cookie_manager = stx.CookieManager()
+
+# Check for existing session cookie
+if not st.session_state.authenticated:
+    cookies = cookie_manager.get_all()
+    if "auth_user" in cookies:
+        st.session_state.authenticated = True
+        st.session_state.username = cookies["auth_user"]
+
+# Ensure URL is clean if authenticated
+if st.session_state.authenticated and "code" in st.query_params:
+    st.query_params.clear()
+    st.rerun()
+
 CLIENT_CONFIG = {
     "web": {
         "client_id": os.getenv("GOOGLE_CLIENT_ID"),
@@ -83,6 +103,8 @@ def validate_email(email):
         return True
     return False
 
+import requests
+
 def get_google_auth_url():
     import google_auth_oauthlib.flow
     flow = google_auth_oauthlib.flow.Flow.from_client_config(
@@ -93,38 +115,138 @@ def get_google_auth_url():
         include_granted_scopes='true')
     return authorization_url
 
-def handle_google_auth():
-    import google_auth_oauthlib.flow
-    # Check for query params
+def get_github_auth_url():
+    """Generates GitHub OAuth URL."""
+    client_id = os.getenv("GITHUB_CLIENT_ID")
+    redirect_uri = os.getenv("GOOGLE_REDIRECT_URI", "http://localhost:8501") # Reuse same redirect URI
+    state = "github_login"
+    return f"https://github.com/login/oauth/authorize?client_id={client_id}&redirect_uri={redirect_uri}&scope=user:email&state={state}"
+
+def handle_oauth_callback():
+    """Handles OAuth callbacks for both Google and GitHub."""
     if "code" in st.query_params:
-        code = st.query_params["code"]
-        try:
-            flow = google_auth_oauthlib.flow.Flow.from_client_config(
-                CLIENT_CONFIG, scopes=SCOPES)
-            flow.redirect_uri = os.getenv("GOOGLE_REDIRECT_URI", "http://localhost:8501")
-            flow.fetch_token(code=code)
-            credentials = flow.credentials
-            
-            # Get User Info
-            import google.auth.transport.requests
-            import google.oauth2.id_token
-            
-            id_info = google.oauth2.id_token.verify_oauth2_token(
-                credentials.id_token, 
-                google.auth.transport.requests.Request(), 
-                os.getenv("GOOGLE_CLIENT_ID")
-            )
-            
-            email = id_info['email']
-            st.session_state.authenticated = True
-            st.session_state.username = email
-            st.success(f"Successfully logged in as {email}")
-            # Clear query params to prevent re-auth loop
+        # If already authenticated, just clear params and stop
+        if st.session_state.authenticated:
             st.query_params.clear()
             st.rerun()
+            return
+
+        code = st.query_params["code"]
+        state = st.query_params.get("state")
+        
+        if state == "github_login":
+            handle_github_auth(code)
+        else:
+            # Assume Google if state is missing or different (Google generates its own state)
+            handle_google_auth(code)
+
+def handle_github_auth(code):
+    """Exchanges code for GitHub access token and user info."""
+    try:
+        client_id = os.getenv("GITHUB_CLIENT_ID")
+        client_secret = os.getenv("GITHUB_CLIENT_SECRET")
+        redirect_uri = os.getenv("GOOGLE_REDIRECT_URI", "http://localhost:8501")
+        
+        # Exchange code for token
+        token_url = "https://github.com/login/oauth/access_token"
+        payload = {
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "code": code,
+            "redirect_uri": redirect_uri
+        }
+        headers = {"Accept": "application/json"}
+        response = requests.post(token_url, json=payload, headers=headers)
+        
+        if response.status_code == 200:
+            token_data = response.json()
+            access_token = token_data.get("access_token")
             
-        except Exception as e:
+            if access_token:
+                # Get User Info
+                user_url = "https://api.github.com/user"
+                user_headers = {"Authorization": f"Bearer {access_token}"}
+                user_resp = requests.get(user_url, headers=user_headers)
+                
+                if user_resp.status_code == 200:
+                    user_data = user_resp.json()
+                    # Get Email (might be private)
+                    email = user_data.get("email")
+                    if not email:
+                        # Fetch emails specifically
+                        email_resp = requests.get("https://api.github.com/user/emails", headers=user_headers)
+                        if email_resp.status_code == 200:
+                            emails = email_resp.json()
+                            # Find primary email
+                            for e in emails:
+                                if e.get("primary") and e.get("verified"):
+                                    email = e.get("email")
+                                    break
+                    
+                    username = email if email else user_data.get("login")
+                    
+                    st.session_state.authenticated = True
+                    st.session_state.username = username
+                    cookie_manager.set("auth_user", username, expires_at=datetime.datetime.now() + datetime.timedelta(days=7))
+                    st.success(f"Successfully logged in as {username}")
+                    st.query_params.clear()
+                    st.rerun()
+                else:
+                    st.error("Failed to fetch GitHub user info.")
+            else:
+                # Handle specific GitHub errors (e.g., bad_verification_code)
+                error_desc = token_data.get('error_description', 'Unknown error')
+                if "bad_verification_code" in token_data.get('error', ''):
+                     st.query_params.clear()
+                     st.rerun()
+                else:
+                    st.error(f"GitHub Login Failed: {error_desc}")
+        else:
+            st.error("Failed to exchange GitHub code.")
+            
+    except Exception as e:
+        st.error(f"GitHub Authentication Error: {e}")
+
+def handle_google_auth(code):
+    import google_auth_oauthlib.flow
+    try:
+        flow = google_auth_oauthlib.flow.Flow.from_client_config(
+            CLIENT_CONFIG, scopes=SCOPES)
+        flow.redirect_uri = os.getenv("GOOGLE_REDIRECT_URI", "http://localhost:8501")
+        flow.fetch_token(code=code)
+        credentials = flow.credentials
+        
+        # Get User Info
+        import google.auth.transport.requests
+        import google.oauth2.id_token
+        
+        id_info = google.oauth2.id_token.verify_oauth2_token(
+            credentials.id_token, 
+            google.auth.transport.requests.Request(), 
+            os.getenv("GOOGLE_CLIENT_ID")
+        )
+        
+        email = id_info['email']
+        st.session_state.authenticated = True
+        st.session_state.username = email
+        cookie_manager.set("auth_user", email, expires_at=datetime.datetime.now() + datetime.timedelta(days=7))
+        st.success(f"Successfully logged in as {email}")
+        # Clear query params to prevent re-auth loop
+        st.query_params.clear()
+        st.rerun()
+        
+    except Exception as e:
+        # Handle invalid_grant (code expired/reused)
+        error_str = str(e).lower()
+        if "invalid_grant" in error_str:
+            # Silently clear params and rerun to reset the flow
+            st.query_params.clear()
+            st.rerun()
+        else:
+            # Show actual error for configuration issues (invalid_request, etc.)
             st.error(f"Authentication failed: {e}")
+            if "invalid_request" in error_str:
+                st.warning("Tip: Check your Google Cloud Console. Ensure 'Authorized redirect URIs' includes exactly: " + os.getenv('GOOGLE_REDIRECT_URI', 'http://localhost:8501'))
 
 
 
@@ -243,8 +365,6 @@ def generate_pdf_report(history, db_manager, dataset_name, description, preview_
     pdf.cell(0, 10, "Data Sample (First 5 & Last 5 Rows):", ln=True)
     
     # Simple Table Renderer
-    # Calculate column widths based on content (naive)
-    # For simplicity in FPDF, we'll just use fixed widths or distribute evenly
     if not preview_df.empty:
         cols = preview_df.columns
         col_width = 190 / len(cols)
@@ -298,8 +418,6 @@ def generate_pdf_report(history, db_manager, dataset_name, description, preview_
                             fig, ax = plt.subplots(figsize=(10, 6))
                             
                             if chart_config.get('chart_type') == 'map':
-                                # Maps are hard to render in static PDF via matplotlib simply
-                                # We could try to plot a scatter of lat/lon
                                 if x_col and y_col:
                                      sns.scatterplot(x=df[y_col], y=df[x_col], ax=ax)
                                      ax.set_title("Map Visualization (Scatter)")
@@ -350,7 +468,7 @@ def login_page():
     """, unsafe_allow_html=True)
     
     # Check for OAuth callback
-    handle_google_auth()
+    handle_oauth_callback()
     
     tab1, tab2 = st.tabs(["Login", "Register"])
     
@@ -361,6 +479,7 @@ def login_page():
             if st.session_state.db_manager.verify_user(username, password):
                 st.session_state.authenticated = True
                 st.session_state.username = username
+                cookie_manager.set("auth_user", username, expires_at=datetime.datetime.now() + datetime.timedelta(days=7))
                 st.success("Logged in successfully!")
                 st.rerun()
             else:
@@ -376,7 +495,7 @@ def login_page():
             # Check if credentials are set and NOT placeholders
             if client_id and client_secret and "your_client_id_here" not in client_id:
                 auth_url = get_google_auth_url()
-                st.link_button("G Google", auth_url)
+                st.markdown(f'<a href="{auth_url}" target="_self"><img src="https://developers.google.com/identity/images/btn_google_signin_dark_normal_web.png" alt="Sign in with Google" style="border-radius: 5px;"></a>', unsafe_allow_html=True)
             else:
                 if st.button("G Google (Simulated)"):
                     st.warning("Real Google Login requires CLIENT_ID in .env. Logging in as Simulated User.")
@@ -384,11 +503,19 @@ def login_page():
                     st.session_state.username = "Google User"
                     st.rerun()
         with col_github:
-            if st.button("🐙 GitHub"):
-                st.session_state.authenticated = True
-                st.session_state.username = "GitHub User"
-                st.toast("Logged in with GitHub (Simulated)")
-                st.rerun()
+            gh_client_id = os.getenv("GITHUB_CLIENT_ID")
+            gh_client_secret = os.getenv("GITHUB_CLIENT_SECRET")
+            
+            if gh_client_id and gh_client_secret:
+                gh_auth_url = get_github_auth_url()
+                # Use a GitHub Sign-in image
+                st.markdown(f'<a href="{gh_auth_url}" target="_self"><img src="https://github.githubassets.com/images/modules/logos_page/GitHub-Mark.png" alt="Sign in with GitHub" style="width: 40px; height: 40px; vertical-align: middle; margin-right: 10px;"> Sign in with GitHub</a>', unsafe_allow_html=True)
+            else:
+                if st.button("🐙 GitHub"):
+                    st.session_state.authenticated = True
+                    st.session_state.username = "GitHub User"
+                    st.toast("Logged in with GitHub (Simulated)")
+                    st.rerun()
     
     with tab2:
         new_email = st.text_input("Email", key="reg_email")
@@ -582,6 +709,7 @@ if navigation == "Profile":
     if st.button("Logout", type="primary"):
         st.session_state.authenticated = False
         st.session_state.username = None
+        cookie_manager.delete("auth_user")
         st.rerun()
 
     st.divider()
